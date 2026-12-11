@@ -3,3 +3,7 @@ version: '${version}'
 main: red.man10.ItemDisplaySample
 api-version: '1.21'
 authors: [forest611]
+permissions:
+  itemdisplaysample.command:
+    description: Allows use of /miniature
+    default: op
