@@ -54,6 +54,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
         }
         for (piece in result.displays) {
             piece.teleportDuration = ROTATION_INTERVAL
+            piece.viewRange = VIEW_RANGE
             root.addPassenger(piece)
         }
         driver.leaveVehicle()
@@ -200,6 +201,9 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
 
         // Ticks between rotation updates of the pieces while turning.
         private const val ROTATION_INTERVAL = 3
+
+        // In units of 64 blocks: clients stop drawing the pieces beyond about 32 blocks.
+        private const val VIEW_RANGE = 0.5f
 
         private val DOWN = Vector(0, -1, 0)
     }
