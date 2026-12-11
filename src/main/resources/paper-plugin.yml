@@ -1,0 +1,5 @@
+name: ItemDisplaySample
+version: '${version}'
+main: red.man10.ItemDisplaySample
+api-version: '1.21'
+authors: [forest611]

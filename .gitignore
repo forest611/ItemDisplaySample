@@ -1,0 +1,12 @@
+.gradle/
+build/
+.kotlin/
+.idea/
+*.iml
+out/
+run/
+local.properties
+.DS_Store
+
+# Test server
+test-server/
