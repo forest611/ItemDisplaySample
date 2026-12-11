@@ -10,12 +10,15 @@ import org.bukkit.entity.Player
 import org.bukkit.persistence.PersistentDataType
 import org.bukkit.scheduler.BukkitRunnable
 import org.bukkit.util.Vector
+import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Drivable miniatures. A vehicle is an invisible root display carrying every block display and the
@@ -26,8 +29,21 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
 
     enum class MountResult { MOUNTED, NO_VEHICLE, OCCUPIED, ALREADY_RIDING, FAILED }
 
+    sealed interface StressResult {
+        data class Started(val vehicles: Int, val displays: Int) : StressResult
+        data class TooManyDisplays(val displays: Long) : StressResult
+        data class Failed(val reason: MiniatureBuilder.Result) : StressResult
+    }
+
+    /** What is asked of a vehicle for one tick; each axis is -1, 0 or 1. */
+    private class Controls(val throttle: Int, val steer: Int)
+
     private val frontKey = NamespacedKey(plugin, "vehicle_front")
     private val seatKey = NamespacedKey(plugin, "vehicle_seat")
+
+    // Roots that currently have a drive running, whoever or whatever is steering.
+    private val driven = HashSet<UUID>()
+    private val stressRoots = ArrayList<Display>()
 
     /**
      * Builds a vehicle from [region] around [driver] and seats them at its center.
@@ -35,13 +51,71 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
      * [seatBlocks] is the seat height above the bottom of the build, in source blocks.
      */
     fun create(region: Region, driver: Player, scale: Float, seatBlocks: Float): MiniatureBuilder.Result {
+        val front = (driver.location.yaw / 90f).roundToInt() * 90f
+        return spawn(region, driver.location, front, scale, seatBlocks, ROTATION_INTERVAL) { root ->
+            driver.leaveVehicle()
+            mount(root, driver)
+        }
+    }
+
+    /**
+     * Load test: spawns [count] driverless vehicles in a grid around [center] and keeps each one
+     * circling at full speed, which is the costliest thing a vehicle does. [rotationInterval]
+     * overrides how often their pieces are turned, to compare update rates.
+     */
+    fun startStress(region: Region, center: Location, count: Int, scale: Float, rotationInterval: Int): StressResult {
+        val side = ceil(sqrt(count.toDouble())).toInt()
+        var displays = 0
+        for (index in 0 until count) {
+            val ground = center.clone().add(
+                (index % side - (side - 1) / 2.0) * STRESS_SPACING,
+                0.0,
+                (index / side - (side - 1) / 2.0) * STRESS_SPACING,
+            )
+            var spawned: Display? = null
+            val result = spawn(region, ground, 0f, scale, 0f, rotationInterval) { spawned = it }
+            val root = spawned
+            if (result !is MiniatureBuilder.Result.Created || root == null) return StressResult.Failed(result)
+
+            val total = result.displays.size.toLong() * count
+            if (total > STRESS_MAX_DISPLAYS) {
+                remove(root)
+                return StressResult.TooManyDisplays(total)
+            }
+            displays += result.displays.size
+            stressRoots += root
+            startDrive(root, rotationInterval) { AUTOPILOT }
+        }
+        return StressResult.Started(count, displays)
+    }
+
+    /** Removes every vehicle spawned by [startStress] and returns how many there were. */
+    fun stopStress(): Int {
+        val roots = stressRoots.filter { it.isValid }
+        roots.forEach(::remove)
+        stressRoots.clear()
+        return roots.size
+    }
+
+    /**
+     * Spawns the body of a vehicle standing on [ground] and hands its root to [onSpawned].
+     * [front] is the yaw the front of the build points at.
+     */
+    private fun spawn(
+        region: Region,
+        ground: Location,
+        front: Float,
+        scale: Float,
+        seatBlocks: Float,
+        rotationInterval: Int,
+        onSpawned: (Display) -> Unit,
+    ): MiniatureBuilder.Result {
         val seat = seatBlocks * scale
         // The root sits at seat height because passengers ride at the root's own position.
-        val origin = driver.location.add(0.0, seat.toDouble(), 0.0).apply {
+        val origin = ground.clone().add(0.0, seat.toDouble(), 0.0).apply {
             yaw = 0f
             pitch = 0f
         }
-        val front = (driver.location.yaw / 90f).roundToInt() * 90f
 
         val result = miniatures.create(region, origin, scale, MiniatureBuilder.DisplayKind.BLOCK, seat)
         if (result !is MiniatureBuilder.Result.Created) return result
@@ -53,13 +127,17 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
             miniatures.addToGroup(root, result.group)
         }
         for (piece in result.displays) {
-            piece.teleportDuration = ROTATION_INTERVAL
+            piece.teleportDuration = rotationInterval
             piece.viewRange = VIEW_RANGE
             root.addPassenger(piece)
         }
-        driver.leaveVehicle()
-        mount(root, driver)
+        onSpawned(root)
         return result
+    }
+
+    private fun remove(root: Display) {
+        root.passengers.filterIsInstance<Display>().forEach { it.remove() }
+        root.remove()
     }
 
     fun mountNearest(player: Player, radius: Double): MountResult {
@@ -69,35 +147,55 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
             .filter { it.persistentDataContainer.has(frontKey) }
             .minByOrNull { it.location.distanceSquared(location) }
             ?: return MountResult.NO_VEHICLE
-        if (root.passengers.any { it is Player }) return MountResult.OCCUPIED
+        if (root.uniqueId in driven || root.passengers.any { it is Player }) return MountResult.OCCUPIED
         return if (mount(root, player)) MountResult.MOUNTED else MountResult.FAILED
     }
 
     private fun mount(root: Display, driver: Player): Boolean {
         if (!root.addPassenger(driver)) return false
-        val data = root.persistentDataContainer
-        val drive = Drive(
-            root = root,
-            driver = driver,
-            pieces = root.passengers.filterIsInstance<Display>(),
-            front = data.getOrDefault(frontKey, PersistentDataType.FLOAT, 0f),
-            seat = data.getOrDefault(seatKey, PersistentDataType.FLOAT, 0f),
-        )
-        object : BukkitRunnable() {
-            override fun run() {
-                if (!drive.tick()) cancel()
+        startDrive(root, ROTATION_INTERVAL) {
+            if (driver.vehicle != root) {
+                null
+            } else {
+                val input = driver.currentInput
+                Controls(axis(input.isForward, input.isBackward), axis(input.isRight, input.isLeft))
             }
-        }.runTaskTimer(plugin, 1L, 1L)
+        }
         return true
     }
 
-    /** One driver's time at the wheel; ends when they dismount or the vehicle is removed. */
+    private fun axis(positive: Boolean, negative: Boolean): Int = (if (positive) 1 else 0) - (if (negative) 1 else 0)
+
+    /** Moves [root] by [controls] every tick until [controls] returns null or the vehicle is removed. */
+    private fun startDrive(root: Display, rotationInterval: Int, controls: () -> Controls?) {
+        val data = root.persistentDataContainer
+        val drive = Drive(
+            root = root,
+            pieces = root.passengers.filterIsInstance<Display>(),
+            front = data.getOrDefault(frontKey, PersistentDataType.FLOAT, 0f),
+            seat = data.getOrDefault(seatKey, PersistentDataType.FLOAT, 0f),
+            rotationInterval = rotationInterval,
+            controls = controls,
+        )
+        driven += root.uniqueId
+        object : BukkitRunnable() {
+            override fun run() {
+                if (!drive.tick()) {
+                    driven -= root.uniqueId
+                    cancel()
+                }
+            }
+        }.runTaskTimer(plugin, 1L, 1L)
+    }
+
+    /** One stretch of driving a vehicle, from the moment something takes its controls. */
     private class Drive(
         private val root: Display,
-        private val driver: Player,
         private val pieces: List<Display>,
         private val front: Float,
         private val seat: Float,
+        private val rotationInterval: Int,
+        private val controls: () -> Controls?,
     ) {
         // World yaw the front of the vehicle points at. The displays are rotated by heading - front.
         private var heading = root.location.yaw + front
@@ -110,19 +208,18 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
         private var ticks = root.entityId
 
         fun tick(): Boolean {
-            if (!root.isValid || driver.vehicle != root) return false
+            if (!root.isValid) return false
+            val input = controls() ?: return false
 
-            val input = driver.currentInput
             speed = when {
-                input.isForward && !input.isBackward -> min(speed + ACCELERATION, MAX_SPEED)
-                input.isBackward && !input.isForward -> max(speed - ACCELERATION, -MAX_REVERSE_SPEED)
+                input.throttle > 0 -> min(speed + ACCELERATION, MAX_SPEED)
+                input.throttle < 0 -> max(speed - ACCELERATION, -MAX_REVERSE_SPEED)
                 abs(speed) < STOP_SPEED -> 0.0
                 else -> speed * FRICTION
             }
             // Steering scales with speed like a car: no turning on the spot, mirrored in reverse.
-            val steer = (if (input.isRight) 1 else 0) - (if (input.isLeft) 1 else 0)
-            val turned = steer != 0 && speed != 0.0
-            if (turned) heading += (steer * TURN_RATE * speed / MAX_SPEED).toFloat()
+            val turned = input.steer != 0 && speed != 0.0
+            if (turned) heading += (input.steer * TURN_RATE * speed / MAX_SPEED).toFloat()
 
             val from = root.location
             val base = from.y - seat
@@ -145,7 +242,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
             // Passengers do not turn with what they ride, so every piece costs a rotation packet per viewer.
             // The body therefore turns in steps, and the pieces' teleport duration glides between them.
             ticks++
-            if (yaw != sentYaw && ticks % ROTATION_INTERVAL == 0) {
+            if (yaw != sentYaw && ticks % rotationInterval == 0) {
                 pieces.forEach { it.setRotation(yaw, 0f) }
                 sentYaw = yaw
             }
@@ -201,8 +298,14 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
         // as stutter. Three ticks spreads the catch-up, like vanilla entity movement does.
         private const val TELEPORT_DURATION = 3
 
-        // Ticks between rotation updates of the pieces while turning.
-        private const val ROTATION_INTERVAL = 3
+        /** Ticks between rotation updates of the pieces while turning. */
+        const val ROTATION_INTERVAL = 3
+
+        const val STRESS_MAX_DISPLAYS = 20_000L
+
+        // Wider than the circle a vehicle turns at full speed, so neighbours never overlap.
+        private const val STRESS_SPACING = 12.0
+        private val AUTOPILOT = Controls(throttle = 1, steer = 1)
 
         // In units of 64 blocks: clients stop drawing the pieces beyond about 32 blocks.
         private const val VIEW_RANGE = 0.5f

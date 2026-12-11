@@ -2,6 +2,7 @@ package red.man10
 
 import com.mojang.brigadier.Command
 import com.mojang.brigadier.arguments.FloatArgumentType
+import com.mojang.brigadier.arguments.IntegerArgumentType
 import com.mojang.brigadier.builder.LiteralArgumentBuilder
 import com.mojang.brigadier.context.CommandContext
 import com.mojang.brigadier.tree.LiteralCommandNode
@@ -23,6 +24,8 @@ object MiniatureCommand {
     private const val MAX_SEAT_BLOCKS = 64f
     private const val REMOVE_RADIUS = 16.0
     private const val RIDE_RADIUS = 16.0
+    private const val MAX_STRESS_VEHICLES = 200
+    private const val MAX_ROTATION_INTERVAL = 20
 
     fun create(
         selections: SelectionManager,
@@ -98,6 +101,45 @@ object MiniatureCommand {
                 ),
             )
             .then(
+                Commands.literal("stress")
+                    .then(
+                        Commands.literal("start").then(
+                            Commands.argument("count", IntegerArgumentType.integer(1, MAX_STRESS_VEHICLES))
+                                .executes(playerOnly { player, context -> startStress(player, context, selections, vehicles) })
+                                .then(
+                                    Commands.argument("scale", FloatArgumentType.floatArg(MIN_SCALE, MAX_SCALE))
+                                        .executes(
+                                            playerOnly { player, context -> startStress(player, context, selections, vehicles) },
+                                        )
+                                        .then(
+                                            Commands.argument(
+                                                "interval",
+                                                IntegerArgumentType.integer(1, MAX_ROTATION_INTERVAL),
+                                            ).executes(
+                                                playerOnly { player, context ->
+                                                    startStress(player, context, selections, vehicles)
+                                                },
+                                            ),
+                                        ),
+                                ),
+                        ),
+                    )
+                    .then(
+                        Commands.literal("stop").executes(
+                            playerOnly { player, _ ->
+                                val removed = vehicles.stopStress()
+                                if (removed == 0) {
+                                    player.sendMessage(Component.text("負荷テスト中の乗り物はありません。", NamedTextColor.RED))
+                                } else {
+                                    player.sendMessage(
+                                        Component.text("負荷テストの乗り物を $removed 台削除しました。", NamedTextColor.GREEN),
+                                    )
+                                }
+                            },
+                        ),
+                    ),
+            )
+            .then(
                 Commands.literal("remove").executes(
                     playerOnly { player, _ ->
                         val removed = miniatures.removeNearest(player.location, REMOVE_RADIUS)
@@ -148,6 +190,41 @@ object MiniatureCommand {
             },
         )
     }
+
+    private fun startStress(
+        player: Player,
+        context: CommandContext<CommandSourceStack>,
+        selections: SelectionManager,
+        vehicles: VehicleManager,
+    ) {
+        val region = selections.regionOf(player)
+        if (region == null) {
+            player.sendMessage(Component.text("先に始点と終点を同じワールド内で指定してください。", NamedTextColor.RED))
+            return
+        }
+        val count = IntegerArgumentType.getInteger(context, "count")
+        val scale = optional(context, "scale", Float::class.javaObjectType) ?: DEFAULT_SCALE
+        val interval = optional(context, "interval", Int::class.javaObjectType) ?: VehicleManager.ROTATION_INTERVAL
+        val message = when (val result = vehicles.startStress(region, player.location, count, scale, interval)) {
+            is VehicleManager.StressResult.Started ->
+                Component.text(
+                    "負荷テストを開始しました。(乗り物 ${result.vehicles} 台 / ディスプレイ ${result.displays} 個 / " +
+                        "向きの更新 $interval tick ごと)",
+                    NamedTextColor.GREEN,
+                )
+            is VehicleManager.StressResult.TooManyDisplays ->
+                Component.text(
+                    "ディスプレイの合計が多すぎます。(${result.displays} 個 / 上限 ${VehicleManager.STRESS_MAX_DISPLAYS})",
+                    NamedTextColor.RED,
+                )
+            is VehicleManager.StressResult.Failed -> describe(result.reason) { "" }
+        }
+        player.sendMessage(message)
+    }
+
+    /** An argument that later nodes of the same branch declare, or null when the command stopped short of it. */
+    private fun <T : Any> optional(context: CommandContext<CommandSourceStack>, name: String, type: Class<T>): T? =
+        if (context.nodes.any { it.node.name == name }) context.getArgument(name, type) else null
 
     private fun createMiniature(
         player: Player,
