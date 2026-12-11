@@ -196,8 +196,10 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
         private const val STEP_HEIGHT = 1.0
         private const val PROBE_MARGIN = 0.01
 
-        // Ticks the client takes to glide to each new position, which smooths the per-tick teleports.
-        private const val TELEPORT_DURATION = 1
+        // Ticks the client takes to glide to each new position. One tick would be enough when updates arrive
+        // evenly, but then every late server tick shows as a freeze followed by a jump, which riders feel
+        // as stutter. Three ticks spreads the catch-up, like vanilla entity movement does.
+        private const val TELEPORT_DURATION = 3
 
         // Ticks between rotation updates of the pieces while turning.
         private const val ROTATION_INTERVAL = 3
