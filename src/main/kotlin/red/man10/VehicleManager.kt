@@ -35,6 +35,18 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
         data class Failed(val reason: MiniatureBuilder.Result) : StressResult
     }
 
+    /** What the driverless vehicles of a load test do. */
+    enum class StressMode {
+        /** Full throttle with the wheel held over: every piece turns constantly, the costliest case. */
+        CIRCLE,
+
+        /** Full throttle straight ahead until something stops the vehicle. */
+        STRAIGHT,
+
+        /** Spawned but never driven, to measure what the entities cost on their own. */
+        IDLE,
+    }
+
     /** What is asked of a vehicle for one tick; each axis is -1, 0 or 1. */
     private class Controls(val throttle: Int, val steer: Int)
 
@@ -59,11 +71,24 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
     }
 
     /**
-     * Load test: spawns [count] driverless vehicles in a grid around [center] and keeps each one
-     * circling at full speed, which is the costliest thing a vehicle does. [rotationInterval]
-     * overrides how often their pieces are turned, to compare update rates.
+     * Load test: spawns [count] driverless vehicles in a grid around [center] and drives them as [mode] says.
+     * [rotationInterval] and [maxSpeed] override the normal update rate of the pieces and the normal
+     * top speed (in blocks per tick), to compare settings.
      */
-    fun startStress(region: Region, center: Location, count: Int, scale: Float, rotationInterval: Int): StressResult {
+    fun startStress(
+        region: Region,
+        center: Location,
+        count: Int,
+        scale: Float,
+        rotationInterval: Int,
+        maxSpeed: Double,
+        mode: StressMode,
+    ): StressResult {
+        val controls = when (mode) {
+            StressMode.CIRCLE -> Controls(throttle = 1, steer = 1)
+            StressMode.STRAIGHT -> Controls(throttle = 1, steer = 0)
+            StressMode.IDLE -> null
+        }
         val side = ceil(sqrt(count.toDouble())).toInt()
         var displays = 0
         for (index in 0 until count) {
@@ -84,7 +109,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
             }
             displays += result.displays.size
             stressRoots += root
-            startDrive(root, rotationInterval) { AUTOPILOT }
+            if (controls != null) startDrive(root, rotationInterval, maxSpeed) { controls }
         }
         return StressResult.Started(count, displays)
     }
@@ -153,7 +178,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
 
     private fun mount(root: Display, driver: Player): Boolean {
         if (!root.addPassenger(driver)) return false
-        startDrive(root, ROTATION_INTERVAL) {
+        startDrive(root, ROTATION_INTERVAL, MAX_SPEED) {
             if (driver.vehicle != root) {
                 null
             } else {
@@ -167,7 +192,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
     private fun axis(positive: Boolean, negative: Boolean): Int = (if (positive) 1 else 0) - (if (negative) 1 else 0)
 
     /** Moves [root] by [controls] every tick until [controls] returns null or the vehicle is removed. */
-    private fun startDrive(root: Display, rotationInterval: Int, controls: () -> Controls?) {
+    private fun startDrive(root: Display, rotationInterval: Int, maxSpeed: Double, controls: () -> Controls?) {
         val data = root.persistentDataContainer
         val drive = Drive(
             root = root,
@@ -175,6 +200,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
             front = data.getOrDefault(frontKey, PersistentDataType.FLOAT, 0f),
             seat = data.getOrDefault(seatKey, PersistentDataType.FLOAT, 0f),
             rotationInterval = rotationInterval,
+            maxSpeed = maxSpeed,
             controls = controls,
         )
         driven += root.uniqueId
@@ -195,6 +221,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
         private val front: Float,
         private val seat: Float,
         private val rotationInterval: Int,
+        private val maxSpeed: Double,
         private val controls: () -> Controls?,
     ) {
         // World yaw the front of the vehicle points at. The displays are rotated by heading - front.
@@ -212,7 +239,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
             val input = controls() ?: return false
 
             speed = when {
-                input.throttle > 0 -> min(speed + ACCELERATION, MAX_SPEED)
+                input.throttle > 0 -> min(speed + ACCELERATION, maxSpeed)
                 input.throttle < 0 -> max(speed - ACCELERATION, -MAX_REVERSE_SPEED)
                 abs(speed) < STOP_SPEED -> 0.0
                 else -> speed * FRICTION
@@ -279,8 +306,10 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
     }
 
     companion object {
+        /** Top speed in blocks per tick. */
+        const val MAX_SPEED = 0.4
+
         // Blocks per tick, and blocks per tick squared.
-        private const val MAX_SPEED = 0.4
         private const val MAX_REVERSE_SPEED = 0.15
         private const val ACCELERATION = 0.02
         private const val FRICTION = 0.9
@@ -305,7 +334,6 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
 
         // Wider than the circle a vehicle turns at full speed, so neighbours never overlap.
         private const val STRESS_SPACING = 12.0
-        private val AUTOPILOT = Controls(throttle = 1, steer = 1)
 
         // In units of 64 blocks: clients stop drawing the pieces beyond about 32 blocks.
         private const val VIEW_RANGE = 0.5f
