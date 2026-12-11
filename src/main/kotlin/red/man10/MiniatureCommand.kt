@@ -96,7 +96,7 @@ object MiniatureCommand {
         }
         val message = when (val result = miniatures.create(region, player.location, scale, kind)) {
             is MiniatureBuilder.Result.Created ->
-                Component.text("ミニチュアを生成しました。(ディスプレイ ${result.displays} 個)", NamedTextColor.GREEN)
+                Component.text("ミニチュアを生成しました。(ディスプレイ ${result.displays.size} 個)", NamedTextColor.GREEN)
             is MiniatureBuilder.Result.RegionTooLarge ->
                 Component.text(
                     "範囲が大きすぎます。(${result.volume} ブロック / 上限 ${MiniatureBuilder.MAX_VOLUME})",
