@@ -7,10 +7,11 @@ class ItemDisplaySample : JavaPlugin() {
 
     override fun onEnable() {
         val selections = SelectionManager(this)
+        val miniatures = MiniatureBuilder(this)
         server.pluginManager.registerEvents(selections, this)
 
         lifecycleManager.registerEventHandler(LifecycleEvents.COMMANDS) { event ->
-            event.registrar().register(MiniatureCommand.create(selections), MiniatureCommand.DESCRIPTION)
+            event.registrar().register(MiniatureCommand.create(selections, miniatures), MiniatureCommand.DESCRIPTION)
         }
     }
 }

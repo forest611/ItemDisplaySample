@@ -1,6 +1,7 @@
 package red.man10
 
 import com.mojang.brigadier.Command
+import com.mojang.brigadier.arguments.FloatArgumentType
 import com.mojang.brigadier.context.CommandContext
 import com.mojang.brigadier.tree.LiteralCommandNode
 import io.papermc.paper.command.brigadier.CommandSourceStack
@@ -14,8 +15,12 @@ object MiniatureCommand {
     const val DESCRIPTION = "Builds item display miniatures from a block selection"
 
     private const val PERMISSION = "itemdisplaysample.command"
+    private const val DEFAULT_SCALE = 0.25f
+    private const val MIN_SCALE = 0.01f
+    private const val MAX_SCALE = 4f
+    private const val REMOVE_RADIUS = 16.0
 
-    fun create(selections: SelectionManager): LiteralCommandNode<CommandSourceStack> =
+    fun create(selections: SelectionManager, miniatures: MiniatureBuilder): LiteralCommandNode<CommandSourceStack> =
         Commands.literal("miniature")
             .requires { it.sender.hasPermission(PERMISSION) }
             .then(
@@ -38,7 +43,58 @@ object MiniatureCommand {
                     playerOnly { player, _ -> selections.setPos2(player, player.location.block) },
                 ),
             )
+            .then(
+                Commands.literal("create")
+                    .executes(playerOnly { player, _ -> createMiniature(player, selections, miniatures, DEFAULT_SCALE) })
+                    .then(
+                        Commands.argument("scale", FloatArgumentType.floatArg(MIN_SCALE, MAX_SCALE)).executes(
+                            playerOnly { player, context ->
+                                val scale = FloatArgumentType.getFloat(context, "scale")
+                                createMiniature(player, selections, miniatures, scale)
+                            },
+                        ),
+                    ),
+            )
+            .then(
+                Commands.literal("remove").executes(
+                    playerOnly { player, _ ->
+                        val removed = miniatures.removeNearest(player.location, REMOVE_RADIUS)
+                        if (removed == 0) {
+                            player.sendMessage(Component.text("近くにミニチュアがありません。", NamedTextColor.RED))
+                        } else {
+                            player.sendMessage(
+                                Component.text("ミニチュアを削除しました。(ItemDisplay $removed 個)", NamedTextColor.GREEN),
+                            )
+                        }
+                    },
+                ),
+            )
             .build()
+
+    private fun createMiniature(player: Player, selections: SelectionManager, miniatures: MiniatureBuilder, scale: Float) {
+        val region = selections.regionOf(player)
+        if (region == null) {
+            player.sendMessage(Component.text("先に始点と終点を同じワールド内で指定してください。", NamedTextColor.RED))
+            return
+        }
+        val message = when (val result = miniatures.create(region, player.location, scale)) {
+            is MiniatureBuilder.Result.Created ->
+                Component.text("ミニチュアを生成しました。(ItemDisplay ${result.displays} 個)", NamedTextColor.GREEN)
+            is MiniatureBuilder.Result.RegionTooLarge ->
+                Component.text(
+                    "範囲が大きすぎます。(${result.volume} ブロック / 上限 ${MiniatureBuilder.MAX_VOLUME})",
+                    NamedTextColor.RED,
+                )
+            is MiniatureBuilder.Result.TooManyDisplays ->
+                Component.text(
+                    "ItemDisplay の数が多すぎます。(${result.displays} 個 / 上限 ${MiniatureBuilder.MAX_DISPLAYS})",
+                    NamedTextColor.RED,
+                )
+            MiniatureBuilder.Result.NothingToDisplay ->
+                Component.text("範囲内に表示できるブロックがありません。", NamedTextColor.RED)
+        }
+        player.sendMessage(message)
+    }
 
     private fun playerOnly(
         action: (Player, CommandContext<CommandSourceStack>) -> Unit,
