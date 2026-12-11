@@ -13,15 +13,22 @@ import org.bukkit.entity.Player
 
 object MiniatureCommand {
 
-    const val DESCRIPTION = "Builds item or block display miniatures from a block selection"
+    const val DESCRIPTION = "Builds display entity miniatures and drivable vehicles from a block selection"
 
     private const val PERMISSION = "itemdisplaysample.command"
+    private const val DRIVING_HELP = "W/S で前後、A/D で旋回、スニークで降ります。"
     private const val DEFAULT_SCALE = 0.25f
     private const val MIN_SCALE = 0.01f
     private const val MAX_SCALE = 4f
+    private const val MAX_SEAT_BLOCKS = 64f
     private const val REMOVE_RADIUS = 16.0
+    private const val RIDE_RADIUS = 16.0
 
-    fun create(selections: SelectionManager, miniatures: MiniatureBuilder): LiteralCommandNode<CommandSourceStack> =
+    fun create(
+        selections: SelectionManager,
+        miniatures: MiniatureBuilder,
+        vehicles: VehicleManager,
+    ): LiteralCommandNode<CommandSourceStack> =
         Commands.literal("miniature")
             .requires { it.sender.hasPermission(PERMISSION) }
             .then(
@@ -48,6 +55,47 @@ object MiniatureCommand {
                 Commands.literal("create")
                     .then(createBranch("item", MiniatureBuilder.DisplayKind.ITEM, selections, miniatures))
                     .then(createBranch("block", MiniatureBuilder.DisplayKind.BLOCK, selections, miniatures)),
+            )
+            .then(
+                Commands.literal("vehicle")
+                    .executes(playerOnly { player, _ -> createVehicle(player, selections, vehicles, DEFAULT_SCALE, 0f) })
+                    .then(
+                        Commands.argument("scale", FloatArgumentType.floatArg(MIN_SCALE, MAX_SCALE))
+                            .executes(
+                                playerOnly { player, context ->
+                                    val scale = FloatArgumentType.getFloat(context, "scale")
+                                    createVehicle(player, selections, vehicles, scale, 0f)
+                                },
+                            )
+                            .then(
+                                Commands.argument("seat", FloatArgumentType.floatArg(0f, MAX_SEAT_BLOCKS)).executes(
+                                    playerOnly { player, context ->
+                                        val scale = FloatArgumentType.getFloat(context, "scale")
+                                        val seat = FloatArgumentType.getFloat(context, "seat")
+                                        createVehicle(player, selections, vehicles, scale, seat)
+                                    },
+                                ),
+                            ),
+                    ),
+            )
+            .then(
+                Commands.literal("ride").executes(
+                    playerOnly { player, _ ->
+                        val message = when (vehicles.mountNearest(player, RIDE_RADIUS)) {
+                            VehicleManager.MountResult.MOUNTED ->
+                                Component.text("乗り物に乗りました。$DRIVING_HELP", NamedTextColor.GREEN)
+                            VehicleManager.MountResult.NO_VEHICLE ->
+                                Component.text("近くに乗り物がありません。", NamedTextColor.RED)
+                            VehicleManager.MountResult.OCCUPIED ->
+                                Component.text("その乗り物には他のプレイヤーが乗っています。", NamedTextColor.RED)
+                            VehicleManager.MountResult.ALREADY_RIDING ->
+                                Component.text("すでに何かに乗っています。", NamedTextColor.RED)
+                            VehicleManager.MountResult.FAILED ->
+                                Component.text("乗り物に乗れませんでした。", NamedTextColor.RED)
+                        }
+                        player.sendMessage(message)
+                    },
+                ),
             )
             .then(
                 Commands.literal("remove").executes(
@@ -82,6 +130,25 @@ object MiniatureCommand {
                 ),
             )
 
+    private fun createVehicle(
+        player: Player,
+        selections: SelectionManager,
+        vehicles: VehicleManager,
+        scale: Float,
+        seat: Float,
+    ) {
+        val region = selections.regionOf(player)
+        if (region == null) {
+            player.sendMessage(Component.text("先に始点と終点を同じワールド内で指定してください。", NamedTextColor.RED))
+            return
+        }
+        player.sendMessage(
+            describe(vehicles.create(region, player, scale, seat)) { displays ->
+                "乗り物を生成しました。(ディスプレイ $displays 個) $DRIVING_HELP"
+            },
+        )
+    }
+
     private fun createMiniature(
         player: Player,
         selections: SelectionManager,
@@ -94,9 +161,17 @@ object MiniatureCommand {
             player.sendMessage(Component.text("先に始点と終点を同じワールド内で指定してください。", NamedTextColor.RED))
             return
         }
-        val message = when (val result = miniatures.create(region, player.location, scale, kind)) {
+        player.sendMessage(
+            describe(miniatures.create(region, player.location, scale, kind)) { displays ->
+                "ミニチュアを生成しました。(ディスプレイ $displays 個)"
+            },
+        )
+    }
+
+    private fun describe(result: MiniatureBuilder.Result, created: (Int) -> String): Component =
+        when (result) {
             is MiniatureBuilder.Result.Created ->
-                Component.text("ミニチュアを生成しました。(ディスプレイ ${result.displays} 個)", NamedTextColor.GREEN)
+                Component.text(created(result.displays.size), NamedTextColor.GREEN)
             is MiniatureBuilder.Result.RegionTooLarge ->
                 Component.text(
                     "範囲が大きすぎます。(${result.volume} ブロック / 上限 ${MiniatureBuilder.MAX_VOLUME})",
@@ -110,8 +185,6 @@ object MiniatureCommand {
             MiniatureBuilder.Result.NothingToDisplay ->
                 Component.text("範囲内に表示できるブロックがありません。", NamedTextColor.RED)
         }
-        player.sendMessage(message)
-    }
 
     private fun playerOnly(
         action: (Player, CommandContext<CommandSourceStack>) -> Unit,

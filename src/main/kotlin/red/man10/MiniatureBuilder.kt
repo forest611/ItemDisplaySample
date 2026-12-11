@@ -26,7 +26,7 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
     }
 
     sealed interface Result {
-        data class Created(val displays: Int) : Result
+        data class Created(val displays: List<Display>, val group: String) : Result
         data class RegionTooLarge(val volume: Long) : Result
         data class TooManyDisplays(val displays: Int) : Result
         data object NothingToDisplay : Result
@@ -39,9 +39,15 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
     /**
      * Spawns the miniature with its bottom face centered on [origin].
      * Every display sits at [origin] itself and is offset through its transformation,
-     * so the whole group shares one position.
+     * so the whole group shares one position. [verticalOffset] lowers the model relative to [origin].
      */
-    fun create(region: Region, origin: Location, scale: Float, kind: DisplayKind): Result {
+    fun create(
+        region: Region,
+        origin: Location,
+        scale: Float,
+        kind: DisplayKind,
+        verticalOffset: Float = 0f,
+    ): Result {
         if (region.volume > MAX_VOLUME) return Result.RegionTooLarge(region.volume)
 
         val pieces = collectPieces(region, kind)
@@ -56,11 +62,11 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
         val group = UUID.randomUUID().toString()
         // Item displays render their model centered on the entity, block displays from its corner.
         val modelOffset = if (kind == DisplayKind.ITEM) 0.5f else 0f
-        for (piece in pieces) {
+        val displays = pieces.map { piece ->
             val transformation = Transformation(
                 Vector3f(
                     (piece.x + modelOffset - region.sizeX / 2f) * scale,
-                    (piece.y + modelOffset) * scale,
+                    (piece.y + modelOffset) * scale - verticalOffset,
                     (piece.z + modelOffset - region.sizeZ / 2f) * scale,
                 ),
                 Quaternionf(),
@@ -77,10 +83,15 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
                     is BlockDisplay -> display.block = piece.data
                 }
                 display.transformation = transformation
-                display.persistentDataContainer.set(groupKey, PersistentDataType.STRING, group)
+                addToGroup(display, group)
             }
         }
-        return Result.Created(pieces.size)
+        return Result.Created(displays, group)
+    }
+
+    /** Marks [display] as part of [group], so that removing the miniature removes it too. */
+    fun addToGroup(display: Display, group: String) {
+        display.persistentDataContainer.set(groupKey, PersistentDataType.STRING, group)
     }
 
     /** Removes the miniature closest to [location] within [radius] and returns how many displays it had. */
