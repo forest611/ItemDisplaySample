@@ -2,6 +2,7 @@ package red.man10
 
 import com.mojang.brigadier.Command
 import com.mojang.brigadier.arguments.FloatArgumentType
+import com.mojang.brigadier.builder.LiteralArgumentBuilder
 import com.mojang.brigadier.context.CommandContext
 import com.mojang.brigadier.tree.LiteralCommandNode
 import io.papermc.paper.command.brigadier.CommandSourceStack
@@ -12,7 +13,7 @@ import org.bukkit.entity.Player
 
 object MiniatureCommand {
 
-    const val DESCRIPTION = "Builds item display miniatures from a block selection"
+    const val DESCRIPTION = "Builds item or block display miniatures from a block selection"
 
     private const val PERMISSION = "itemdisplaysample.command"
     private const val DEFAULT_SCALE = 0.25f
@@ -45,15 +46,8 @@ object MiniatureCommand {
             )
             .then(
                 Commands.literal("create")
-                    .executes(playerOnly { player, _ -> createMiniature(player, selections, miniatures, DEFAULT_SCALE) })
-                    .then(
-                        Commands.argument("scale", FloatArgumentType.floatArg(MIN_SCALE, MAX_SCALE)).executes(
-                            playerOnly { player, context ->
-                                val scale = FloatArgumentType.getFloat(context, "scale")
-                                createMiniature(player, selections, miniatures, scale)
-                            },
-                        ),
-                    ),
+                    .then(createBranch("item", MiniatureBuilder.DisplayKind.ITEM, selections, miniatures))
+                    .then(createBranch("block", MiniatureBuilder.DisplayKind.BLOCK, selections, miniatures)),
             )
             .then(
                 Commands.literal("remove").executes(
@@ -63,7 +57,7 @@ object MiniatureCommand {
                             player.sendMessage(Component.text("近くにミニチュアがありません。", NamedTextColor.RED))
                         } else {
                             player.sendMessage(
-                                Component.text("ミニチュアを削除しました。(ItemDisplay $removed 個)", NamedTextColor.GREEN),
+                                Component.text("ミニチュアを削除しました。(ディスプレイ $removed 個)", NamedTextColor.GREEN),
                             )
                         }
                     },
@@ -71,15 +65,38 @@ object MiniatureCommand {
             )
             .build()
 
-    private fun createMiniature(player: Player, selections: SelectionManager, miniatures: MiniatureBuilder, scale: Float) {
+    private fun createBranch(
+        name: String,
+        kind: MiniatureBuilder.DisplayKind,
+        selections: SelectionManager,
+        miniatures: MiniatureBuilder,
+    ): LiteralArgumentBuilder<CommandSourceStack> =
+        Commands.literal(name)
+            .executes(playerOnly { player, _ -> createMiniature(player, selections, miniatures, DEFAULT_SCALE, kind) })
+            .then(
+                Commands.argument("scale", FloatArgumentType.floatArg(MIN_SCALE, MAX_SCALE)).executes(
+                    playerOnly { player, context ->
+                        val scale = FloatArgumentType.getFloat(context, "scale")
+                        createMiniature(player, selections, miniatures, scale, kind)
+                    },
+                ),
+            )
+
+    private fun createMiniature(
+        player: Player,
+        selections: SelectionManager,
+        miniatures: MiniatureBuilder,
+        scale: Float,
+        kind: MiniatureBuilder.DisplayKind,
+    ) {
         val region = selections.regionOf(player)
         if (region == null) {
             player.sendMessage(Component.text("先に始点と終点を同じワールド内で指定してください。", NamedTextColor.RED))
             return
         }
-        val message = when (val result = miniatures.create(region, player.location, scale)) {
+        val message = when (val result = miniatures.create(region, player.location, scale, kind)) {
             is MiniatureBuilder.Result.Created ->
-                Component.text("ミニチュアを生成しました。(ItemDisplay ${result.displays} 個)", NamedTextColor.GREEN)
+                Component.text("ミニチュアを生成しました。(ディスプレイ ${result.displays} 個)", NamedTextColor.GREEN)
             is MiniatureBuilder.Result.RegionTooLarge ->
                 Component.text(
                     "範囲が大きすぎます。(${result.volume} ブロック / 上限 ${MiniatureBuilder.MAX_VOLUME})",
@@ -87,7 +104,7 @@ object MiniatureCommand {
                 )
             is MiniatureBuilder.Result.TooManyDisplays ->
                 Component.text(
-                    "ItemDisplay の数が多すぎます。(${result.displays} 個 / 上限 ${MiniatureBuilder.MAX_DISPLAYS})",
+                    "ディスプレイの数が多すぎます。(${result.displays} 個 / 上限 ${MiniatureBuilder.MAX_DISPLAYS})",
                     NamedTextColor.RED,
                 )
             MiniatureBuilder.Result.NothingToDisplay ->

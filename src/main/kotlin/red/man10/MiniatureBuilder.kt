@@ -3,6 +3,9 @@ package red.man10
 import org.bukkit.Location
 import org.bukkit.Material
 import org.bukkit.NamespacedKey
+import org.bukkit.block.data.BlockData
+import org.bukkit.entity.BlockDisplay
+import org.bukkit.entity.Display
 import org.bukkit.entity.ItemDisplay
 import org.bukkit.inventory.ItemStack
 import org.bukkit.persistence.PersistentDataType
@@ -11,8 +14,16 @@ import org.joml.Quaternionf
 import org.joml.Vector3f
 import java.util.UUID
 
-/** Rebuilds a block region as a scaled-down cluster of item displays, one display per visible block. */
+/** Rebuilds a block region as a scaled-down cluster of display entities, one display per visible block. */
 class MiniatureBuilder(plugin: ItemDisplaySample) {
+
+    enum class DisplayKind {
+        /** Shows each block as its item. Block states such as facing or shape are lost. */
+        ITEM,
+
+        /** Shows each block with its exact block state. */
+        BLOCK,
+    }
 
     sealed interface Result {
         data class Created(val displays: Int) : Result
@@ -21,7 +32,7 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
         data object NothingToDisplay : Result
     }
 
-    private class Piece(val x: Int, val y: Int, val z: Int, val item: Material)
+    private class Piece(val x: Int, val y: Int, val z: Int, val data: BlockData)
 
     private val groupKey = NamespacedKey(plugin, "miniature_group")
 
@@ -30,10 +41,10 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
      * Every display sits at [origin] itself and is offset through its transformation,
      * so the whole group shares one position.
      */
-    fun create(region: Region, origin: Location, scale: Float): Result {
+    fun create(region: Region, origin: Location, scale: Float, kind: DisplayKind): Result {
         if (region.volume > MAX_VOLUME) return Result.RegionTooLarge(region.volume)
 
-        val pieces = collectPieces(region)
+        val pieces = collectPieces(region, kind)
         if (pieces.isEmpty()) return Result.NothingToDisplay
         if (pieces.size > MAX_DISPLAYS) return Result.TooManyDisplays(pieces.size)
 
@@ -43,18 +54,29 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
             pitch = 0f
         }
         val group = UUID.randomUUID().toString()
-        val scaleVector = Vector3f(scale)
+        // Item displays render their model centered on the entity, block displays from its corner.
+        val modelOffset = if (kind == DisplayKind.ITEM) 0.5f else 0f
         for (piece in pieces) {
-            // Item displays render their model centered on the entity, hence the half-block shift.
-            val translation = Vector3f(
-                (piece.x + 0.5f - region.sizeX / 2f) * scale,
-                (piece.y + 0.5f) * scale,
-                (piece.z + 0.5f - region.sizeZ / 2f) * scale,
+            val transformation = Transformation(
+                Vector3f(
+                    (piece.x + modelOffset - region.sizeX / 2f) * scale,
+                    (piece.y + modelOffset) * scale,
+                    (piece.z + modelOffset - region.sizeZ / 2f) * scale,
+                ),
+                Quaternionf(),
+                Vector3f(scale),
+                Quaternionf(),
             )
-            anchor.world.spawn(anchor, ItemDisplay::class.java) { display ->
-                display.setItemStack(ItemStack(piece.item))
-                display.itemDisplayTransform = ItemDisplay.ItemDisplayTransform.NONE
-                display.transformation = Transformation(translation, Quaternionf(), scaleVector, Quaternionf())
+            val displayClass = if (kind == DisplayKind.ITEM) ItemDisplay::class.java else BlockDisplay::class.java
+            anchor.world.spawn(anchor, displayClass) { display ->
+                when (display) {
+                    is ItemDisplay -> {
+                        display.setItemStack(ItemStack(piece.data.placementMaterial))
+                        display.itemDisplayTransform = ItemDisplay.ItemDisplayTransform.NONE
+                    }
+                    is BlockDisplay -> display.block = piece.data
+                }
+                display.transformation = transformation
                 display.persistentDataContainer.set(groupKey, PersistentDataType.STRING, group)
             }
         }
@@ -63,21 +85,21 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
 
     /** Removes the miniature closest to [location] within [radius] and returns how many displays it had. */
     fun removeNearest(location: Location, radius: Double): Int {
-        val nearest = location.getNearbyEntitiesByType(ItemDisplay::class.java, radius)
+        val nearest = location.getNearbyEntitiesByType(Display::class.java, radius)
             .filter { groupOf(it) != null }
             .minByOrNull { it.location.distanceSquared(location) }
             ?: return 0
         val group = groupOf(nearest)
-        val members = nearest.location.getNearbyEntitiesByType(ItemDisplay::class.java, GROUP_SEARCH_RADIUS)
+        val members = nearest.location.getNearbyEntitiesByType(Display::class.java, GROUP_SEARCH_RADIUS)
             .filter { groupOf(it) == group }
         members.forEach { it.remove() }
         return members.size
     }
 
-    private fun groupOf(display: ItemDisplay): String? =
+    private fun groupOf(display: Display): String? =
         display.persistentDataContainer.get(groupKey, PersistentDataType.STRING)
 
-    private fun collectPieces(region: Region): List<Piece> {
+    private fun collectPieces(region: Region, kind: DisplayKind): List<Piece> {
         val sizeX = region.sizeX
         val sizeY = region.sizeY
         val sizeZ = region.sizeZ
@@ -95,15 +117,19 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
 
         val pieces = ArrayList<Piece>()
         for (x in 0 until sizeX) for (y in 0 until sizeY) for (z in 0 until sizeZ) {
-            if (types[index(x, y, z)]!!.isAir) continue
+            val type = types[index(x, y, z)]!!
+            if (type.isAir) continue
             val hidden = occludes(x - 1, y, z) && occludes(x + 1, y, z) &&
                 occludes(x, y - 1, z) && occludes(x, y + 1, z) &&
                 occludes(x, y, z - 1) && occludes(x, y, z + 1)
             if (hidden) continue
-            // Maps blocks without an item of their own (wall torches, crops, ...) to the item that places them.
-            val item = world.getBlockData(region.minX + x, region.minY + y, region.minZ + z).placementMaterial
-            if (item.isAir) continue
-            pieces += Piece(x, y, z, item)
+            val data = world.getBlockData(region.minX + x, region.minY + y, region.minZ + z)
+            val displayable = when (kind) {
+                // Blocks without an item of their own (wall torches, crops, ...) show the item that places them.
+                DisplayKind.ITEM -> !data.placementMaterial.isAir
+                DisplayKind.BLOCK -> type !in UNRENDERED_AS_BLOCK
+            }
+            if (displayable) pieces += Piece(x, y, z, data)
         }
         return pieces
     }
@@ -114,5 +140,8 @@ class MiniatureBuilder(plugin: ItemDisplaySample) {
 
         // All displays of a group share one position, so a tight radius is enough to find its members.
         private const val GROUP_SEARCH_RADIUS = 0.5
+
+        // Block displays do not draw fluids, so these would only add invisible entities.
+        private val UNRENDERED_AS_BLOCK = setOf(Material.WATER, Material.LAVA, Material.BUBBLE_COLUMN)
     }
 }
