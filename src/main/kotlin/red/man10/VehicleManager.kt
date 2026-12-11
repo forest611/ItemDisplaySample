@@ -53,7 +53,7 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
             miniatures.addToGroup(root, result.group)
         }
         for (piece in result.displays) {
-            piece.teleportDuration = TELEPORT_DURATION
+            piece.teleportDuration = ROTATION_INTERVAL
             root.addPassenger(piece)
         }
         driver.leaveVehicle()
@@ -103,6 +103,11 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
         private var speed = 0.0
         private var fallSpeed = 0.0
 
+        // Yaw the pieces were last told to face. Seeding the counter from the entity id spreads
+        // the rotation updates of different vehicles over different ticks.
+        private var sentYaw = Location.normalizeYaw(root.location.yaw)
+        private var ticks = root.entityId
+
         fun tick(): Boolean {
             if (!root.isValid || driver.vehicle != root) return false
 
@@ -136,7 +141,13 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
             if (turned || to.x != from.x || to.y != from.y || to.z != from.z) {
                 root.teleport(to, TeleportFlag.EntityState.RETAIN_PASSENGERS)
             }
-            if (turned) pieces.forEach { it.setRotation(yaw, 0f) }
+            // Passengers do not turn with what they ride, so every piece costs a rotation packet per viewer.
+            // The body therefore turns in steps, and the pieces' teleport duration glides between them.
+            ticks++
+            if (yaw != sentYaw && ticks % ROTATION_INTERVAL == 0) {
+                pieces.forEach { it.setRotation(yaw, 0f) }
+                sentYaw = yaw
+            }
             return true
         }
 
@@ -186,6 +197,9 @@ class VehicleManager(private val plugin: ItemDisplaySample, private val miniatur
 
         // Ticks the client takes to glide to each new position, which smooths the per-tick teleports.
         private const val TELEPORT_DURATION = 1
+
+        // Ticks between rotation updates of the pieces while turning.
+        private const val ROTATION_INTERVAL = 3
 
         private val DOWN = Vector(0, -1, 0)
     }
